@@ -1,0 +1,8 @@
+# Upstream russh has PEM grammar and public test key fixtures in these files.
+[allowlist]
+paths = [
+  '^russh/src/helpers\.rs$',
+  '^russh/src/keys/format/mod\.rs$',
+  '^russh/src/keys/format/tests\.rs$',
+  '^russh/src/keys/mod\.rs$',
+]
