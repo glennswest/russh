@@ -516,6 +516,13 @@ mod tests {
         let rsa = ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
         let private = Arc::new(PrivateKey::from(rsa));
 
+        // A matching legacy request and SHA-1 signature must also be denied.
+        let mut session = test_auth_session();
+        let mut handler = AcceptAnyKey::default();
+        let packet = publickey_signed_packet_as("alice", private.clone(), "ssh-rsa", None);
+        session.process_packet(&mut handler, &packet).await.unwrap();
+        assert!(!handler.authenticated);
+
         // Announces rsa-sha2-512, but the signature blob is ssh-rsa (SHA-1).
         let mut session = test_auth_session();
         let mut handler = AcceptAnyKey::default();
@@ -960,6 +967,14 @@ impl Encrypted {
         let is_real = map_err!(u8::decode(r))?;
 
         let pubkey_algo = map_err!(String::decode(r))?;
+        // The authorized RSA key format is ssh-rsa, but authentication must
+        // request rsa-sha2-256 or rsa-sha2-512. The ssh-rsa request signs
+        // with SHA-1 and is outside this node's accepted key policy.
+        if pubkey_algo == "ssh-rsa" {
+            auth_user.clear();
+            reject_auth_request(until, &mut self.write, auth_request).await?;
+            return Ok(());
+        }
         let pubkey_key = map_err!(Bytes::decode(r))?;
         let key_or_cert = PublicKeyOrCertificate::decode(&pubkey_algo, &pubkey_key);
 
