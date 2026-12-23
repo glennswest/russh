@@ -78,6 +78,34 @@ pub(crate) struct CommonSession<Config> {
     pub strict_kex: bool,
     pub alive_timeouts: usize,
     pub received_data: bool,
+    /// Notified when a consumer took data of its channel.
+    pub(crate) window_credit: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl<C> CommonSession<C> {
+    /// Hand received data to the consumer of its channel, without waiting for
+    /// it. False if the data is to be ignored (RFC 4254, section 5.2).
+    pub(crate) fn receive_data(
+        &mut self,
+        id: ChannelId,
+        channel: Option<&crate::channels::ChannelRef>,
+        ext: Option<u32>,
+        data: &bytes::Bytes,
+    ) -> Result<bool, crate::Error> {
+        if let Some(ref mut enc) = self.encrypted
+            && !enc.receive_window(id, data.len())
+        {
+            debug!("ignored data beyond the window of channel {id:?}");
+            return Ok(false);
+        }
+        if let Some(channel) = channel
+            && channel.send_data(ext, data.clone(), &self.window_credit)
+                == Err(crate::channels::QueueError::Full)
+        {
+            return Err(crate::Error::Inconsistent);
+        }
+        Ok(true)
+    }
 }
 
 impl<C> Debug for CommonSession<C> {
@@ -302,37 +330,55 @@ impl Encrypted {
         }
     }
 
-    pub fn adjust_window_size(
+    /// Take received data off the window granted to the peer. False if the
+    /// peer sent more than it was granted.
+    pub fn receive_window(&mut self, channel: ChannelId, length: usize) -> bool {
+        let Some(channel) = self.channels.get_mut(&channel) else {
+            return true;
+        };
+        match u32::try_from(length)
+            .ok()
+            .and_then(|length| channel.sender_window_size.checked_sub(length))
+        {
+            Some(left) => {
+                channel.sender_window_size = left;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Grant the peer more of the window, except for the `unread` bytes that
+    /// the channel's consumer has not taken.
+    pub fn grant_window(
         &mut self,
         channel: ChannelId,
-        data: &[u8],
+        unread: usize,
         target: u32,
     ) -> Result<bool, crate::Error> {
-        if let Some(channel) = self.channels.get_mut(&channel) {
-            trace!(
-                "adjust_window_size, channel = {}, size = {},",
-                channel.sender_channel, target
-            );
-            // Ignore extra data.
-            // https://tools.ietf.org/html/rfc4254#section-5.2
-            if data.len() as u32 <= channel.sender_window_size {
-                channel.sender_window_size -= data.len() as u32;
-            }
-            if channel.sender_window_size < target / 2 {
-                debug!(
-                    "sender_window_size {:?}, target {:?}",
-                    channel.sender_window_size, target
-                );
-                push_packet!(self.write, {
-                    self.write.push(msg::CHANNEL_WINDOW_ADJUST);
-                    channel.recipient_channel.encode(&mut self.write)?;
-                    (target - channel.sender_window_size).encode(&mut self.write)?;
-                });
-                channel.sender_window_size = target;
-                return Ok(true);
-            }
+        let Some(channel) = self.channels.get_mut(&channel) else {
+            return Ok(false);
+        };
+        if channel.sender_window_size >= target / 2 {
+            return Ok(false);
         }
-        Ok(false)
+        let window = target.saturating_sub(u32::try_from(unread).unwrap_or(u32::MAX));
+        let amount = window.saturating_sub(channel.sender_window_size);
+        // Not in many small steps, but always once all of the data was taken.
+        if amount == 0 || (unread > 0 && amount < target / 4) {
+            return Ok(false);
+        }
+        trace!(
+            "grant {amount} bytes of window, channel = {}",
+            channel.sender_channel
+        );
+        push_packet!(self.write, {
+            self.write.push(msg::CHANNEL_WINDOW_ADJUST);
+            channel.recipient_channel.encode(&mut self.write)?;
+            amount.encode(&mut self.write)?;
+        });
+        channel.sender_window_size = window;
+        Ok(true)
     }
 
     fn flush_channel(

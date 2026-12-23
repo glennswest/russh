@@ -18,7 +18,7 @@ Only a reviewed merge brings upstream code in:
 ## Tests
 
 ```bash
-cargo test --locked -p russh --no-default-features --features ring,rsa --lib --test test_kex_shared_secret
+cargo test --locked -p russh --no-default-features --features ring,rsa --lib --tests
 ```
 
 `Cargo.lock` is committed on this branch, although upstream ignores it, so that the tests build the same dependencies each time.

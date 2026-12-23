@@ -3,12 +3,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::mpsc::Sender;
 use tokio::sync::{Mutex, Notify};
 
 use crate::{ChannelId, ChannelOpenFailure, Error, Pty, Sig};
 
 pub mod io;
+
+mod queue;
+pub(crate) use queue::{QueueError, QueueReceiver, queue};
 
 mod channel_ref;
 pub use channel_ref::ChannelRef;
@@ -154,7 +157,7 @@ impl WindowSizeRef {
 ///
 /// Allows you to read from a channel without borrowing the session
 pub struct ChannelReadHalf {
-    pub(crate) receiver: Receiver<ChannelMsg>,
+    pub(crate) receiver: QueueReceiver,
 }
 
 impl std::fmt::Debug for ChannelReadHalf {
@@ -483,7 +486,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
         window_size: u32,
         channel_buffer_size: usize,
     ) -> (Self, ChannelRef) {
-        let (tx, rx) = tokio::sync::mpsc::channel(channel_buffer_size);
+        let (tx, rx) = queue(channel_buffer_size);
         let window_size = WindowSizeRef::new(window_size);
         let read_half = ChannelReadHalf { receiver: rx };
         let write_half = ChannelWriteHalf {
@@ -871,9 +874,11 @@ mod tests {
             Channel::<(ChannelId, ChannelMsg)>::new(ChannelId(9), sender, 1024, 1024, 8);
         for data in [&b""[..], b"ab", b"", b"cd"] {
             let data = Bytes::from_static(data);
-            reference.send(ChannelMsg::Data { data }).await.unwrap();
+            reference
+                .send_data(None, data, &Default::default())
+                .unwrap();
         }
-        reference.send(ChannelMsg::Eof).await.unwrap();
+        reference.send(ChannelMsg::Eof).unwrap();
         let mut read = Vec::new();
         channel.make_reader().read_to_end(&mut read).await.unwrap();
         assert_eq!(read, b"abcd");
