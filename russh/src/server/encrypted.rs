@@ -323,9 +323,13 @@ mod tests {
         // The last one is beyond the window, and ignored.
         let packets = window as usize / payload.len();
         for _ in 0..=packets {
-            timeout(session.process_packet(&mut handler, &packet))
-                .await
-                .unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                session.process_packet(&mut handler, &packet),
+            )
+            .await
+            .expect("the session waits for the consumer")
+            .unwrap();
         }
         assert_eq!(session.channels[&channel].unread(), window as usize);
         assert_eq!(session.window_size(&channel), 0);
@@ -338,7 +342,10 @@ mod tests {
                 Some(ChannelMsg::Data { data }) if data == payload
             ));
         }
-        timeout(session.common.window_credit.clone().notified()).await;
+        let credit = session.common.window_credit.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(10), credit.notified())
+            .await
+            .expect("the session is told of taken data");
         session.grant_windows(&mut handler).unwrap();
         assert_eq!(session.window_size(&channel), window);
     }
