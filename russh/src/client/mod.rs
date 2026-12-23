@@ -59,7 +59,8 @@ use tokio::sync::oneshot;
 pub use crate::auth::AuthResult;
 use crate::cert::PublicKeyOrCertificate;
 use crate::channels::{
-    Channel, ChannelMsg, ChannelReadHalf, ChannelRef, ChannelWriteHalf, WindowSizeRef,
+    Channel, ChannelMsg, ChannelReadHalf, ChannelRef, ChannelWriteHalf, QueueReceiver,
+    WindowSizeRef, queue,
 };
 use crate::cipher::{self, OpeningKey, clear};
 use crate::kex::{KexAlgorithmImplementor, KexCause, KexProgress, SessionKexState};
@@ -698,7 +699,7 @@ impl<H: Handler> Handle<H> {
     /// Wait for confirmation that a channel is open
     async fn wait_channel_confirmation(
         &self,
-        mut receiver: Receiver<ChannelMsg>,
+        mut receiver: QueueReceiver,
         window_size_ref: WindowSizeRef,
     ) -> Result<Channel<Msg>, crate::Error> {
         loop {
@@ -800,7 +801,7 @@ impl<H: Handler> Handle<H> {
     /// usable when it's confirmed by the server, as indicated by the
     /// `confirmed` field of the corresponding `Channel`.
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -818,7 +819,7 @@ impl<H: Handler> Handle<H> {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -849,7 +850,7 @@ impl<H: Handler> Handle<H> {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -871,7 +872,7 @@ impl<H: Handler> Handle<H> {
         &self,
         socket_path: S,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -1209,6 +1210,7 @@ where
             strict_kex: false,
             alive_timeouts: 0,
             received_data: false,
+            window_credit: Default::default(),
             remote_sshid: sshid.into(),
         },
         session_receiver,
@@ -1337,6 +1339,32 @@ impl Session {
         }
     }
 
+    /// Grant the window of `channel` again, for what its consumer has taken.
+    pub(crate) fn grant_window<H: Handler>(
+        &mut self,
+        channel: ChannelId,
+        handler: &mut H,
+    ) -> Result<(), Error> {
+        let unread = self.channels.get(&channel).map_or(0, |chan| chan.unread());
+        if let Some(ref mut enc) = self.common.encrypted
+            && enc.grant_window(channel, unread, self.common.config.window_size)?
+        {
+            let window = handler.adjust_window(channel, self.target_window_size);
+            if window > 0 {
+                self.target_window_size = window
+            }
+        }
+        Ok(())
+    }
+
+    fn grant_windows<H: Handler>(&mut self, handler: &mut H) -> Result<(), Error> {
+        let channels: Vec<_> = self.channels.keys().copied().collect();
+        for channel in channels {
+            self.grant_window(channel, handler)?;
+        }
+        Ok(())
+    }
+
     async fn run_inner<H: Handler + Send, R: AsyncRead + AsyncWrite + Unpin + Send>(
         &mut self,
         stream_read: SshRead<ReadHalf<R>>,
@@ -1365,6 +1393,7 @@ impl Session {
 
         let reading = start_reading(stream_read, buffer, opening_cipher);
         pin!(reading);
+        let credit = self.common.window_credit.clone();
 
         #[allow(clippy::panic)] // false positive in select! macro
         while !self.common.disconnected {
@@ -1422,6 +1451,9 @@ impl Session {
                 () = &mut rekey_timer => {
                     // The flush after the select sees the elapsed limit.
                     debug!("rekey time limit reached");
+                }
+                () = credit.notified(), if !self.kex.active() => {
+                    self.grant_windows(handler)?;
                 }
                 () = &mut keepalive_timer => {
                     if let Some(ref mut enc) = self.common.encrypted
@@ -2129,6 +2161,7 @@ mod tests {
                 strict_kex: false,
                 alive_timeouts: 0,
                 received_data: false,
+                window_credit: Default::default(),
                 remote_sshid: b"SSH-2.0-test".to_vec(),
                 packet_writer: PacketWriter::clear(),
             },
@@ -2412,6 +2445,7 @@ mod tests {
                 strict_kex: false,
                 alive_timeouts: 0,
                 received_data: false,
+                window_credit: Default::default(),
                 remote_sshid: b"SSH-2.0-test".to_vec(),
                 packet_writer: PacketWriter::clear(),
             },

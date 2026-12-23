@@ -1138,6 +1138,7 @@ async fn read_ssh_id<R: AsyncRead + Unpin>(
         strict_kex: false,
         alive_timeouts: 0,
         received_data: false,
+        window_credit: Default::default(),
         remote_sshid: sshid.into(),
     };
     Ok(session)
