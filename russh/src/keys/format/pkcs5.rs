@@ -26,7 +26,27 @@ pub fn decode_pkcs5(
                 let mut dec = secret.to_vec();
                 c.decrypt_padded::<Pkcs7>(&mut dec)?.to_vec()
             }
-            Encryption::Aes256Cbc(_) => unimplemented!(),
+            Encryption::Aes256Cbc(ref iv) => {
+                // OpenSSL's EVP_BytesToKey: each further digest also covers
+                // the one before it.
+                let mut key = [0u8; 32];
+                let mut previous: &[u8] = &[];
+                let mut digest;
+                for half in key.chunks_exact_mut(16) {
+                    let mut c = md5::Context::new();
+                    c.consume(previous);
+                    c.consume(pass.as_bytes());
+                    c.consume(&iv[..8]);
+                    digest = c.finalize();
+                    half.copy_from_slice(&digest.0);
+                    previous = &digest.0;
+                }
+
+                #[allow(clippy::unwrap_used)] // AES parameters are static
+                let c = cbc::Decryptor::<Aes256>::new_from_slices(&key, &iv[..]).unwrap();
+                let mut dec = secret.to_vec();
+                c.decrypt_padded::<Pkcs7>(&mut dec)?.to_vec()
+            }
         };
         // TODO: presumably pkcs5 could contain non-RSA keys?
         #[cfg(feature = "rsa")]

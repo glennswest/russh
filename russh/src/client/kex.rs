@@ -333,6 +333,13 @@ impl ClientKex {
                 ensure_end(&signature_reader)?;
                 ensure_end(r)?;
 
+                // RFC 8332 3.1: the signature uses the negotiated algorithm,
+                // which for an RSA key also fixes the hash.
+                if signature.algorithm() != names.key {
+                    debug!("server signed with {:?}, not {:?}", signature.algorithm(), names.key);
+                    return Err(Error::WrongServerSig);
+                }
+
                 if let Err(e) =
                     signature::Verifier::verify(&server_host_key, hash.as_ref(), &signature)
                 {

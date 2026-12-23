@@ -336,11 +336,16 @@ async fn test_kex_done_on_rekey() {
     let large_data = vec![0u8; 2048];
     channel.data(&large_data[..]).await.unwrap();
 
-    // Wait a bit for rekey to potentially happen
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
     // Check that we received the echoed data back
     let _msg = channel.wait().await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while *kex_count.lock().unwrap() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the rekey reached the handler");
 
     channel.eof().await.unwrap();
     session
@@ -351,6 +356,9 @@ async fn test_kex_done_on_rekey() {
     // Verify first shared secret was captured
     let first = first_secret.lock().unwrap();
     assert!(first.is_some(), "First shared secret should be captured");
+    let second = second_secret.lock().unwrap();
+    assert!(second.is_some(), "Second shared secret should be captured");
+    assert_ne!(*first, *second, "A rekey must agree a fresh secret");
 }
 
 // Test handlers

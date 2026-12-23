@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures::future::Future;
 use futures::stream::{Stream, StreamExt};
 use ssh_encoding::{Decode, Encode, Reader};
-use ssh_key::PrivateKey;
+use ssh_key::{HashAlg, PrivateKey};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::sleep;
@@ -346,11 +346,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
             }
         };
         let agent = if needs_confirm {
-            let (agent, ok) = {
-                let _pk = key.clone();
-                Box::new(futures::future::ready((agent, true)))
-            }
-            .await;
+            let (agent, ok) = agent.confirm(key.clone()).await;
             if !ok {
                 return Ok((agent, false));
             }
@@ -358,10 +354,21 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
         } else {
             agent
         };
-        writebuf.push(msg::SIGN_RESPONSE);
         let data = Bytes::decode(r)?;
+        // SSH_AGENT_RSA_SHA2_256 and SSH_AGENT_RSA_SHA2_512; zero is SHA-1.
+        let flags = u32::decode(r)?;
+        let hash_alg = if !key.algorithm().is_rsa() {
+            None
+        } else if flags & 4 != 0 {
+            Some(HashAlg::Sha512)
+        } else if flags & 2 != 0 {
+            Some(HashAlg::Sha256)
+        } else {
+            None
+        };
+        writebuf.push(msg::SIGN_RESPONSE);
 
-        sign_with_hash_alg(&PrivateKeyWithHashAlg::new(key, None), &data)?.encode(writebuf)?;
+        sign_with_hash_alg(&PrivateKeyWithHashAlg::new(key, hash_alg), &data)?.encode(writebuf)?;
 
         let len = writebuf.len();
         BigEndian::write_u32(writebuf, (len - 4) as u32);
@@ -375,8 +382,67 @@ mod tests {
     use byteorder::{BigEndian, ByteOrder};
     use tokio::io::AsyncWriteExt;
 
-    use super::{Connection, KeyStore, Lock, MAX_AGENT_FRAME_LEN};
+    use ssh_encoding::Encode;
+
+    use super::{Agent, Connection, Constraint, KeyStore, Lock, MAX_AGENT_FRAME_LEN, msg};
+    use crate::helpers::EncodedExt;
     use crate::keys::Error;
+
+    #[derive(Clone)]
+    struct Denies;
+
+    impl Agent for Denies {
+        fn confirm(
+            self,
+            _pk: std::sync::Arc<ssh_key::PrivateKey>,
+        ) -> Box<dyn std::future::Future<Output = (Self, bool)> + Unpin + Send> {
+            Box::new(futures::future::ready((self, false)))
+        }
+    }
+
+    async fn sign<A: Agent + Sync>(agent: A, key: ssh_key::PrivateKey, constraints: Vec<Constraint>, flags: u32) -> Vec<u8> {
+        let blob = key.public_key().key_data().encoded().unwrap();
+        let mut request = vec![msg::SIGN_REQUEST];
+        blob.encode(&mut request).unwrap();
+        b"data".as_slice().encode(&mut request).unwrap();
+        flags.encode(&mut request).unwrap();
+        let entry = (std::sync::Arc::new(key), std::time::SystemTime::now(), constraints);
+        let mut connection = Connection {
+            lock: Lock(std::sync::Arc::new(std::sync::RwLock::new(crate::CryptoVec::new()))),
+            keys: KeyStore(std::sync::Arc::new(std::sync::RwLock::new(
+                std::collections::HashMap::from([(blob, entry)]),
+            ))),
+            agent: Some(agent),
+            s: tokio::io::duplex(64).0,
+            buf: request,
+        };
+        let mut reply = Vec::new();
+        connection.respond(&mut reply).await.unwrap();
+        reply
+    }
+
+    #[tokio::test]
+    async fn a_refused_confirmation_gives_no_signature() {
+        let key = || {
+            ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()
+        };
+        let reply = sign(Denies, key(), vec![Constraint::Confirm], 0).await;
+        assert_eq!(reply, [0, 0, 0, 1, msg::FAILURE]);
+        let reply = sign(Denies, key(), vec![], 0).await;
+        assert_eq!(reply.get(4), Some(&msg::SIGN_RESPONSE));
+    }
+
+    #[cfg(feature = "rsa")]
+    #[tokio::test]
+    async fn rsa_signature_flags_choose_the_hash() {
+        for (flags, name) in [(2, "rsa-sha2-256"), (4, "rsa-sha2-512")] {
+            let reply = sign((), crate::keys::format::tests::rsa_key(), vec![], flags).await;
+            let mut expected = Vec::new();
+            name.encode(&mut expected).unwrap();
+            // Frame length, message type, signature length, algorithm name.
+            assert_eq!(reply.get(9..9 + expected.len()), Some(&expected[..]));
+        }
+    }
 
     #[test]
     fn oversized_agent_request_is_rejected_before_allocation() -> std::io::Result<()> {

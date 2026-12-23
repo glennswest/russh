@@ -49,7 +49,7 @@ use tokio::pin;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::cipher::{OpeningKey, clear};
-use crate::kex::dh::groups::{BUILTIN_SAFE_DH_GROUPS, DH_GROUP14, DhGroup};
+use crate::kex::dh::groups::{BUILTIN_SAFE_DH_GROUPS, DhGroup};
 use crate::kex::{KexProgress, SessionKexState};
 use crate::session::*;
 use crate::ssh_read::*;
@@ -826,27 +826,44 @@ pub trait Handler: Sized {
         gex_params: &GexParams,
     ) -> impl Future<Output = Result<Option<DhGroup>, Self::Error>> + Send {
         async {
-            let mut best_group = &DH_GROUP14;
+            Ok(closest_group(gex_params))
+        }
+    }
+}
 
-            // Find _some_ matching group
-            for group in BUILTIN_SAFE_DH_GROUPS.iter() {
-                if group.bit_size() >= gex_params.min_group_size()
-                    && group.bit_size() <= gex_params.max_group_size()
-                {
-                    best_group = *group;
-                    break;
-                }
-            }
+/// The smallest built-in group of at least the preferred size, else the
+/// largest one, always within the client's bounds (RFC 4419 section 3).
+fn closest_group(gex_params: &GexParams) -> Option<DhGroup> {
+    let bounds = gex_params.min_group_size()..=gex_params.max_group_size();
+    let allowed: Vec<&DhGroup> = BUILTIN_SAFE_DH_GROUPS
+        .iter()
+        .copied()
+        .filter(|group| bounds.contains(&group.bit_size()))
+        .collect();
+    allowed
+        .iter()
+        .filter(|group| group.bit_size() >= gex_params.preferred_group_size())
+        .min_by_key(|group| group.bit_size())
+        .or_else(|| allowed.iter().max_by_key(|group| group.bit_size()))
+        .map(|group| (*group).clone())
+}
 
-            // Find _closest_ matching group
-            for group in BUILTIN_SAFE_DH_GROUPS.iter() {
-                if group.bit_size() > gex_params.preferred_group_size() {
-                    best_group = *group;
-                    break;
-                }
-            }
+#[cfg(test)]
+mod gex_tests {
+    use super::closest_group;
+    use crate::client::GexParams;
 
-            Ok(Some(best_group.clone()))
+    #[test]
+    fn the_group_stays_within_the_requested_bounds() {
+        for (min, preferred, max, expected) in [
+            (2048, 2048, 2048, Some(2048)),
+            (2048, 2049, 8192, Some(4096)),
+            (2048, 3000, 3072, Some(2048)),
+            (4096, 8192, 8192, Some(4096)),
+            (6144, 8192, 8192, None),
+        ] {
+            let params = GexParams::new(min, preferred, max).unwrap();
+            assert_eq!(closest_group(&params).map(|group| group.bit_size()), expected);
         }
     }
 }

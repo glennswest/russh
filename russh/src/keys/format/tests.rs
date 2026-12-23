@@ -87,3 +87,47 @@ fn test_ec_malformed_der_returns_error() {
     let result = decode_secret_key("-----BEGIN EC PRIVATE KEY-----\nMIIBaAIBAQQg\n-----END EC PRIVATE KEY-----", None);
     assert!(result.is_err(), "Should fail on truncated key");
 }
+
+/// A throwaway key made with `openssl genrsa -traditional -aes256 2048`.
+#[cfg(feature = "rsa")]
+pub(crate) fn rsa_key() -> PrivateKey {
+    let key = r#"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-256-CBC,1E1072EB23C1C80E58805EC6601E69A4
+
+FbPbdCmrSW16voxXMfqMYIza+QjaA6hassAfVAdWmHLd7bDJjQKbkDmnjqVl0+Ls
+ZBtnUFRaeAT3E9ALRbPYzuN7AuWtTNLHYBH1LRNesa/ZGrCyd1GMHUVbKde6isEL
+SI9mfX5ZXLNjQDXb/t2sC0tO5T2StKZ74UJ5gvPCD2GVaNtQkik93lAo2EZToX4+
+FYpY4kFPTzPIsshfZgkVyUl06G7zfvXnoBakiO9PZOV0OTvkRMvcnwSRlX3KQqEl
+O7fNQqupUyLLRDYogbeijsme3OS0bXF5ONlFqcVPNsfJlEKqhNsWH9672t+0OlyD
+SAff1yWfrynM+6khbfkDOdN8qmZuCRmC4mgwwUyRu/LQkTUC2lH1BihTqTjnO6XE
+3richCMja5Wu1B9z7PoakLcBF1ZNJT6DAjP1/Wy2Iv+40J/goF6vyYi4Yu+jfeVX
+dG1n0LjOsKSWWah7pNBs0p+fo2kkfQ6Udvb63HqHW41+GyPAfaMNOP3/I8/XjJ4/
+BYTpSwuqbW6svRrWFucdKjPK/qt6HfVaRgvj0qRqRhC4pnY+fkoUu0j7yldYjTu+
+2iHE5ALQUtJpiXM9t34VGow8PGBEkuaegAL//PNIYxNwIHnwNKygL0DfPwqRWvQE
+I5cSq7ojDPIm1+3/M9KyXcrZ9PqkAHchJkPlkVnP8S/EGNCfz+Fo2r6lzmXqLrYd
+n5xzD3Yhk7VhSl/e0cKPvm8tsi3NnR35+5Bn0OaPUGflhTQHhmeI8ZjVymb5ZAG0
+2Q9lfOTMxohRjuEHMdcPdSDZIo7cjE1lnqqkrQXqSiWIqfjQbWcVg6OaT2jl4Sdx
+nItGEBNeEx+Rs966WUpRKb6XnyHFi+Y0ifF/pLXZiVn0+xSd2w5mJoBL+wjS4n+v
+wLRCJrzLDbmli3DU9XKreptVhsbuxBrNRDwZ3ijzA1JsX/8oK35vd7KUXh4zuh8x
+BnuTtlECG8khNHarprBtdOMBgT33Tmo5xBqxgNvaW9oFoAmR6QyECu43l9UBCsoj
+3eArgjaWdnOne32VyMv35Fk0aWHFxlCvBNYoZaqdgudKGqYyv5a8uHvKf4K5JvCz
+5M4QDKHQTnu/OSwyxYEKfT/+QuFCmz6zDJBrLpSe1nHXYlzndpjV0rxbtcYdzf7y
+XBpGMJmKTU8hRrG3TcoEqB1rFP4WIU04V1nsWMckE6t+IGGvMMrA1sXfiIwzma87
+5KQNaNIuXHW1sVGIPcG8JPP9sx0xGfMGGfTWQtv9hqlykNHH5Ze86MW1v7dhv52I
+K9uK3JWFhK8QLNF4jOgVg5EVrQlSYhmGCBc192vHE4QYy/PsvWWCGhifS9hyaH9e
+teg/oi12JWe5WUNw8x2wTfpAeVqCEKWyd87wagPGfExtr9EpNwS2sqtc+ncG1xQI
+4Cx7zRD7dfdUITanE8Kq6aO0z+wo3jKivcdEVE/bwnVPZFtYBSWK5gC5P6GsXG6M
+FWhZTsTKW79920znHhZ07Cuye+p0yagOB0zmKskmMqFawXQ6XAF1hilyMaiC0qx3
+1Zvuy1wBvFD39WYanbdv+h9OKs9p3J8SIWy3FidxEhv9uySF54ZlqV2zAAbMkQN3
+-----END RSA PRIVATE KEY-----"#;
+    assert!(decode_secret_key(key, Some("wrong")).is_err());
+    assert!(decode_secret_key(key, None).is_err());
+    decode_secret_key(key, Some("storm-fixture")).unwrap()
+}
+
+#[cfg(feature = "rsa")]
+#[test]
+fn test_aes256_encrypted_pkcs1_key() {
+    assert!(rsa_key().algorithm().is_rsa());
+}

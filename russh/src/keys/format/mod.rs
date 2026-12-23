@@ -9,7 +9,7 @@ use crate::keys::Error;
 pub mod openssh;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use self::openssh::*;
 
@@ -19,6 +19,7 @@ pub use self::pkcs5::*;
 pub mod pkcs8;
 
 const AES_128_CBC: &str = "DEK-Info: AES-128-CBC,";
+const AES_256_CBC: &str = "DEK-Info: AES-256-CBC,";
 
 #[derive(Clone, Copy, Debug)]
 /// AES encryption key.
@@ -56,15 +57,18 @@ pub fn decode_secret_key(secret: &str, password: Option<&str>) -> Result<Private
                 }
                 if l.chars().all(is_base64_char) {
                     sec.push_str(l)
-                } else if l.starts_with(AES_128_CBC) {
-                    let iv_: Vec<u8> =
-                        HEXLOWER_PERMISSIVE.decode(l.split_at(AES_128_CBC.len()).1.as_bytes())?;
+                } else if let Some(value) = l.strip_prefix(AES_128_CBC).or(l.strip_prefix(AES_256_CBC)) {
+                    let iv_: Vec<u8> = HEXLOWER_PERMISSIVE.decode(value.as_bytes())?;
                     if iv_.len() != 16 {
                         return Err(Error::CouldNotReadKey);
                     }
                     let mut iv = [0; 16];
                     iv.clone_from_slice(&iv_);
-                    format = Some(Format::Pkcs5Encrypted(Encryption::Aes128Cbc(iv)))
+                    format = Some(Format::Pkcs5Encrypted(if l.starts_with(AES_256_CBC) {
+                        Encryption::Aes256Cbc(iv)
+                    } else {
+                        Encryption::Aes128Cbc(iv)
+                    }))
                 }
             }
             if l == "-----BEGIN OPENSSH PRIVATE KEY-----" {

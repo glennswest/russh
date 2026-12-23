@@ -216,7 +216,6 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         id.encode(&mut self.buf)?;
         pin.encode(&mut self.buf)?;
         if !constraints.is_empty() {
-            (constraints.len() as u32).encode(&mut self.buf)?;
             for cons in constraints {
                 match *cons {
                     Constraint::KeyLifetime { seconds } => {
@@ -237,8 +236,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         }
         let len = self.buf.len() - 4;
         BigEndian::write_u32(&mut self.buf[..], len as u32);
-        self.read_response().await?;
-        Ok(())
+        self.read_success().await
     }
 
     /// Lock the agent, making it refuse to sign until unlocked.
@@ -249,8 +247,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         passphrase.encode(&mut self.buf)?;
         let len = self.buf.len() - 4;
         BigEndian::write_u32(&mut self.buf[..], len as u32);
-        self.read_response().await?;
-        Ok(())
+        self.read_success().await
     }
 
     /// Unlock the agent, allowing it to sign again.
@@ -262,8 +259,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         let len = self.buf.len() - 4;
         #[allow(clippy::indexing_slicing)] // static length
         BigEndian::write_u32(&mut self.buf[..], len as u32);
-        self.read_response().await?;
-        Ok(())
+        self.read_success().await
     }
 
     /// Ask the agent for a list of identities, including certificates.
@@ -530,8 +526,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         public.key_data().encoded()?.encode(&mut self.buf)?;
         let len = self.buf.len() - 4;
         BigEndian::write_u32(&mut self.buf[..], len as u32);
-        self.read_response().await?;
-        Ok(())
+        self.read_success().await
     }
 
     /// Ask the agent to remove a smartcard from its memory.
@@ -543,8 +538,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         pin.encode(&mut self.buf)?;
         let len = self.buf.len() - 4;
         BigEndian::write_u32(&mut self.buf[..], len as u32);
-        self.read_response().await?;
-        Ok(())
+        self.read_success().await
     }
 
     /// Ask the agent to forget all known keys.
@@ -552,9 +546,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.buf.clear();
         self.buf.resize(4, 0);
         msg::REMOVE_ALL_IDENTITIES.encode(&mut self.buf)?;
-        1u32.encode(&mut self.buf)?;
-        self.read_success().await?;
-        Ok(())
+        BigEndian::write_u32(&mut self.buf[..], 1);
+        self.read_success().await
     }
 
     /// Send a custom message to the agent.
@@ -563,11 +556,11 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.buf.resize(4, 0);
         msg::EXTENSION.encode(&mut self.buf)?;
         typ.encode(&mut self.buf)?;
-        ext.encode(&mut self.buf)?;
+        // The contents follow as they are, without a length.
+        self.buf.extend_from_slice(ext);
         let len = self.buf.len() - 4;
-        (len as u32).encode(&mut self.buf)?;
-        self.read_response().await?;
-        Ok(())
+        BigEndian::write_u32(&mut self.buf[..], len as u32);
+        self.read_success().await
     }
 
     /// Ask the agent what extensions about supported extensions.
@@ -577,7 +570,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         msg::EXTENSION.encode(&mut self.buf)?;
         typ.encode(&mut self.buf)?;
         let len = self.buf.len() - 4;
-        (len as u32).encode(&mut self.buf)?;
+        BigEndian::write_u32(&mut self.buf[..], len as u32);
         self.read_response().await?;
 
         match self.buf.split_first() {
@@ -595,8 +588,51 @@ mod tests {
     use byteorder::{BigEndian, ByteOrder};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{AgentClient, MAX_AGENT_FRAME_LEN};
+    use super::{AgentClient, Constraint, MAX_AGENT_FRAME_LEN, msg};
     use crate::keys::Error;
+
+    /// Answer one request with `status` and return the request's body.
+    async fn served(mut peer: tokio::io::DuplexStream, status: u8) -> Vec<u8> {
+        let mut length = [0u8; 4];
+        peer.read_exact(&mut length).await.unwrap();
+        let mut body = vec![0; BigEndian::read_u32(&length) as usize];
+        peer.read_exact(&mut body).await.unwrap();
+        peer.write_all(&[0, 0, 0, 1, status]).await.unwrap();
+        body
+    }
+
+    #[tokio::test]
+    async fn requests_are_framed_and_failures_are_reported() {
+        for (status, accepted) in [(msg::SUCCESS, true), (msg::FAILURE, false)] {
+            let (peer, stream) = tokio::io::duplex(1024);
+            let (body, result) = tokio::join!(served(peer, status), async {
+                AgentClient::connect(stream).lock(b"pw").await
+            });
+            assert_eq!(body, [msg::LOCK, 0, 0, 0, 2, b'p', b'w']);
+            assert_eq!(result.is_ok(), accepted);
+
+            let (peer, stream) = tokio::io::duplex(1024);
+            let (body, result) = tokio::join!(served(peer, status), async {
+                AgentClient::connect(stream).remove_all_identities().await
+            });
+            assert_eq!(body, [msg::REMOVE_ALL_IDENTITIES]);
+            assert_eq!(result.is_ok(), accepted);
+
+            let (peer, stream) = tokio::io::duplex(1024);
+            let (body, result) = tokio::join!(served(peer, status), async {
+                AgentClient::connect(stream).extension(b"x", b"raw").await
+            });
+            assert_eq!(body, [msg::EXTENSION, 0, 0, 0, 1, b'x', b'r', b'a', b'w']);
+            assert_eq!(result.is_ok(), accepted);
+
+            let (peer, stream) = tokio::io::duplex(1024);
+            let (body, result) = tokio::join!(served(peer, status), async {
+                AgentClient::connect(stream).add_smartcard_key("r", b"", &[Constraint::Confirm]).await
+            });
+            assert_eq!(body, [msg::ADD_SMARTCARD_KEY_CONSTRAINED, 0, 0, 0, 1, b'r', 0, 0, 0, 0, msg::CONSTRAIN_CONFIRM]);
+            assert_eq!(result.is_ok(), accepted);
+        }
+    }
 
     #[test]
     fn oversized_agent_response_is_rejected_before_allocation() -> std::io::Result<()> {
