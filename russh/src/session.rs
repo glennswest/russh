@@ -368,6 +368,10 @@ impl Encrypted {
         if amount == 0 || (unread > 0 && amount < target / 4) {
             return Ok(false);
         }
+        trace!(
+            "grant {amount} bytes of window, channel = {}",
+            channel.sender_channel
+        );
         push_packet!(self.write, {
             self.write.push(msg::CHANNEL_WINDOW_ADJUST);
             channel.recipient_channel.encode(&mut self.write)?;

@@ -874,9 +874,11 @@ mod tests {
             Channel::<(ChannelId, ChannelMsg)>::new(ChannelId(9), sender, 1024, 1024, 8);
         for data in [&b""[..], b"ab", b"", b"cd"] {
             let data = Bytes::from_static(data);
-            reference.send(ChannelMsg::Data { data }).await.unwrap();
+            reference
+                .send_data(None, data, &Default::default())
+                .unwrap();
         }
-        reference.send(ChannelMsg::Eof).await.unwrap();
+        reference.send(ChannelMsg::Eof).unwrap();
         let mut read = Vec::new();
         channel.make_reader().read_to_end(&mut read).await.unwrap();
         assert_eq!(read, b"abcd");
