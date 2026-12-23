@@ -116,16 +116,16 @@ async fn stream(addr: SocketAddr, data: &[u8], tx: watch::Sender<()>) -> Result<
 
     let mut writer = channel.make_writer();
 
-    // TCP listener will buffer one extra message
-    for _ in 0..=CHANNEL_BUFFER_SIZE {
-        assert!(writer.write(data).await.is_ok());
-    }
+    // The server takes one window of data, however many messages its channel
+    // could hold, until its consumer reads.
+    assert!(writer.write(data).await.is_ok());
     let pending_write = async { writer.write(data).await.unwrap() };
     sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(pending_write.now_or_never(), None);
-    // Make space on the buffer
+    // Let the consumer take one message
     tx.send(()).unwrap();
-    assert!(writer.write(data).await.is_ok());
+    let written = timeout(Duration::from_secs(10), writer.write(data)).await?;
+    assert!(written.is_ok());
 
     Ok(())
 }
