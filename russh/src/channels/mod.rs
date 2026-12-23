@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -117,6 +118,7 @@ pub enum ChannelMsg {
 pub(crate) struct WindowSizeRef {
     value: Arc<Mutex<u32>>,
     notifier: Arc<Notify>,
+    closed: Arc<AtomicBool>,
 }
 
 impl WindowSizeRef {
@@ -125,7 +127,17 @@ impl WindowSizeRef {
         Self {
             value: Arc::new(Mutex::new(initial)),
             notifier,
+            closed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// No window credit can arrive any more: fail the writers waiting for it.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notifier.notify_waiters();
+        // Kept for a writer that has not started to wait yet; each writer that
+        // sees the close passes it on.
+        self.notifier.notify_one();
     }
 
     pub(crate) async fn update(&self, value: u32) {
@@ -365,6 +377,10 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
         }
         loop {
             let mut window_size = self.window_size.value.lock().await;
+            if self.window_size.closed.load(Ordering::Acquire) {
+                self.window_size.notifier.notify_one();
+                return Err(Error::SendError);
+            }
             let writable = (self.max_packet_size as usize)
                 .min(*window_size as usize)
                 .min(remaining);
@@ -436,6 +452,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
             self.id,
             self.window_size.value.clone(),
             self.window_size.subscribe(),
+            self.window_size.closed.clone(),
             self.max_packet_size,
             ext,
         )
@@ -665,6 +682,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
                 self.write_half.id,
                 self.write_half.window_size.value.clone(),
                 self.write_half.window_size.subscribe(),
+                self.write_half.window_size.closed.clone(),
                 self.write_half.max_packet_size,
                 None,
             ),
@@ -813,6 +831,52 @@ mod tests {
             }
             msg => panic!("unexpected message: {msg:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_session_side_fails_blocked_writers() {
+        use tokio::io::AsyncWriteExt;
+
+        let (sender, _receiver) = mpsc::channel(8);
+        let (channel, reference) =
+            Channel::<(ChannelId, ChannelMsg)>::new(ChannelId(9), sender, 1024, 0, 8);
+        let mut stdout = channel.make_writer();
+        let mut stderr = channel.make_writer_ext(Some(1));
+        let writers = [
+            tokio::spawn(async move { stdout.write_all(b"out").await.is_err() }),
+            tokio::spawn(async move { stderr.write_all(b"err").await.is_err() }),
+            tokio::spawn(async move {
+                channel.data_bytes(Bytes::from_static(b"owned")).await.is_err()
+            }),
+        ];
+        tokio::task::yield_now().await;
+        assert!(writers.iter().all(|writer| !writer.is_finished()));
+
+        drop(reference);
+        for writer in writers {
+            let failed = tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+                .await
+                .expect("a writer stayed blocked after the channel closed")
+                .unwrap();
+            assert!(failed);
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_data_is_not_end_of_stream() {
+        use tokio::io::AsyncReadExt;
+
+        let (sender, _receiver) = mpsc::channel(8);
+        let (mut channel, reference) =
+            Channel::<(ChannelId, ChannelMsg)>::new(ChannelId(9), sender, 1024, 1024, 8);
+        for data in [&b""[..], b"ab", b"", b"cd"] {
+            let data = Bytes::from_static(data);
+            reference.send(ChannelMsg::Data { data }).await.unwrap();
+        }
+        reference.send(ChannelMsg::Eof).await.unwrap();
+        let mut read = Vec::new();
+        channel.make_reader().read_to_end(&mut read).await.unwrap();
+        assert_eq!(read, b"abcd");
     }
 
     #[tokio::test]

@@ -207,7 +207,7 @@ pub(crate) trait KexAlgorithmImplementor {
         &self,
         session_id: &[u8],
         exchange_hash: &[u8],
-        cipher: cipher::Name,
+        cipher: cipher::NamePair,
         remote_to_local_mac: mac::Name,
         local_to_remote_mac: mac::Name,
         is_server: bool,
@@ -371,12 +371,17 @@ pub(crate) fn compute_keys<D: Digest>(
     shared_secret: Option<&SharedSecret>,
     session_id: &[u8],
     exchange_hash: &[u8],
-    cipher: cipher::Name,
+    cipher: cipher::NamePair,
     remote_to_local_mac: mac::Name,
     local_to_remote_mac: mac::Name,
     is_server: bool,
 ) -> Result<super::cipher::CipherPair, Error> {
-    let cipher = CIPHERS.get(&cipher).ok_or(Error::UnknownAlgo)?;
+    let remote_to_local_cipher = CIPHERS
+        .get(&cipher.remote_to_local)
+        .ok_or(Error::UnknownAlgo)?;
+    let local_to_remote_cipher = CIPHERS
+        .get(&cipher.local_to_remote)
+        .ok_or(Error::UnknownAlgo)?;
     let remote_to_local_mac = MACS.get(&remote_to_local_mac).ok_or(Error::UnknownAlgo)?;
     let local_to_remote_mac = MACS.get(&local_to_remote_mac).ok_or(Error::UnknownAlgo)?;
 
@@ -446,8 +451,12 @@ pub(crate) fn compute_keys<D: Digest>(
                     let mut nonce = nonce.borrow_mut();
                     let mut mac = mac.borrow_mut();
 
-                    compute_key(local_to_remote, &mut key, cipher.key_len())?;
-                    compute_key(local_to_remote_nonce, &mut nonce, cipher.nonce_len())?;
+                    compute_key(local_to_remote, &mut key, local_to_remote_cipher.key_len())?;
+                    compute_key(
+                        local_to_remote_nonce,
+                        &mut nonce,
+                        local_to_remote_cipher.nonce_len(),
+                    )?;
                     compute_key(
                         local_to_remote_mac_key,
                         &mut mac,
@@ -455,17 +464,21 @@ pub(crate) fn compute_keys<D: Digest>(
                     )?;
 
                     let local_to_remote =
-                        cipher.make_sealing_key(&key, &nonce, &mac, *local_to_remote_mac);
+                        local_to_remote_cipher.make_sealing_key(&key, &nonce, &mac, *local_to_remote_mac);
 
-                    compute_key(remote_to_local, &mut key, cipher.key_len())?;
-                    compute_key(remote_to_local_nonce, &mut nonce, cipher.nonce_len())?;
+                    compute_key(remote_to_local, &mut key, remote_to_local_cipher.key_len())?;
+                    compute_key(
+                        remote_to_local_nonce,
+                        &mut nonce,
+                        remote_to_local_cipher.nonce_len(),
+                    )?;
                     compute_key(
                         remote_to_local_mac_key,
                         &mut mac,
                         remote_to_local_mac.key_len(),
                     )?;
                     let remote_to_local =
-                        cipher.make_opening_key(&key, &nonce, &mac, *remote_to_local_mac);
+                        remote_to_local_cipher.make_opening_key(&key, &nonce, &mac, *remote_to_local_mac);
 
                     Ok(super::cipher::CipherPair {
                         local_to_remote,

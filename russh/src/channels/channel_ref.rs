@@ -24,6 +24,13 @@ impl ChannelRef {
     }
 }
 
+/// The session drops its side when the channel or the connection ends.
+impl Drop for ChannelRef {
+    fn drop(&mut self) {
+        self.window_size.close();
+    }
+}
+
 impl std::ops::Deref for ChannelRef {
     type Target = Sender<ChannelMsg>;
 

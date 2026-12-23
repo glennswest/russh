@@ -44,7 +44,10 @@ pub struct Names {
     pub kex: kex::Name,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub key: Algorithm,
-    pub cipher: cipher::Name,
+    /// Client to server.
+    pub client_cipher: cipher::Name,
+    /// Server to client.
+    pub server_cipher: cipher::Name,
     pub client_mac: mac::Name,
     pub server_mac: mac::Name,
     pub server_compression: compression::Compression,
@@ -381,20 +384,26 @@ pub(crate) trait Select {
 
         // Cipher
 
-        let cipher_list = NameList::decode(&mut r)?;
-        let (_cipher_both_first, cipher) =
-            Self::select(&pref.cipher, &cipher_list, AlgorithmKind::Cipher)?;
-        String::decode(&mut r)?; // cipher server-to-client.
+        let (_, client_cipher) = Self::select(
+            &pref.cipher,
+            &NameList::decode(&mut r)?,
+            AlgorithmKind::Cipher,
+        )?;
+        let (_, server_cipher) = Self::select(
+            &pref.cipher,
+            &NameList::decode(&mut r)?,
+            AlgorithmKind::Cipher,
+        )?;
 
         // MAC
-
-        let need_mac = CIPHERS.get(&cipher).map(|x| x.needs_mac()).unwrap_or(false);
 
         // Select a MAC, refusing `none` whenever the negotiated cipher needs an
         // integrity MAC — regardless of whether `none` was a common choice or
         // only the no-common-MAC fallback. Pairing e.g. aes*-ctr/cbc with
         // mac=none yields a tag_len() of 0 and a panic on the read path.
-        let select_mac = |list: &[String]| match Self::select(&pref.mac, list, AlgorithmKind::Mac) {
+        let select_mac = |cipher: &cipher::Name, list: &[String]| {
+            let need_mac = CIPHERS.get(cipher).map(|x| x.needs_mac()).unwrap_or(false);
+            match Self::select(&pref.mac, list, AlgorithmKind::Mac) {
             Ok((_, m)) if need_mac && m == mac::NONE => Err(Error::NoCommonAlgo {
                 kind: AlgorithmKind::Mac,
                 ours: pref.mac.iter().map(|x| x.as_ref().to_owned()).collect(),
@@ -403,10 +412,11 @@ pub(crate) trait Select {
             Ok((_, m)) => Ok(m),
             Err(_) if !need_mac => Ok(mac::NONE),
             Err(e) => Err(e),
+            }
         };
 
-        let client_mac = select_mac(&NameList::decode(&mut r)?)?;
-        let server_mac = select_mac(&NameList::decode(&mut r)?)?;
+        let client_mac = select_mac(&client_cipher, &NameList::decode(&mut r)?)?;
+        let server_mac = select_mac(&server_cipher, &NameList::decode(&mut r)?)?;
 
         // Compression
 
@@ -438,7 +448,8 @@ pub(crate) trait Select {
         Ok(Names {
             kex: kex_algorithm,
             key: key_algorithm,
-            cipher,
+            client_cipher,
+            server_cipher,
             client_mac,
             server_mac,
             client_compression,
@@ -713,6 +724,35 @@ mod tests {
             None, &KexCause::Initial).unwrap();
         assert_eq!(names.kex, kex::MLKEM768X25519_SHA256);
         assert!(names.ignore_guessed, "wrong guess must be ignored");
+    }
+
+    /// RFC 4253 section 7.1 negotiates each direction from its own name-list.
+    #[test]
+    fn each_direction_uses_its_own_cipher_list() {
+        let mut buf = vec![msg::KEXINIT];
+        buf.extend_from_slice(&[0u8; 16]);
+        for names in [
+            "curve25519-sha256",
+            "ssh-ed25519",
+            "aes256-ctr",                    // client to server
+            "chacha20-poly1305@openssh.com", // server to client
+            "hmac-sha2-256",
+            "hmac-sha2-512",
+            "none",
+            "none",
+            "",
+            "",
+        ] {
+            names.encode(&mut buf).unwrap();
+        }
+        0u8.encode(&mut buf).unwrap();
+        0u32.encode(&mut buf).unwrap();
+        let names = Server::read_kex(&buf, &Preferred::DEFAULT, None, None, &KexCause::Initial)
+            .unwrap();
+        assert_eq!(names.client_cipher, cipher::AES_256_CTR);
+        assert_eq!(names.server_cipher, cipher::CHACHA20_POLY1305);
+        assert_eq!(names.client_mac, mac::HMAC_SHA256);
+        assert_eq!(names.server_mac, mac::HMAC_SHA512);
     }
 
     /// A correct guess (client's first == server's first) must NOT be ignored.

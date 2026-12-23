@@ -284,6 +284,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pty_req_extension_opcode_ends_the_modes() {
+        let result = timeout(raw_channel_request_signal(|server_channel| {
+            pty_req_payload(server_channel, &[Pty::VINTR as u8, 0, 0, 0, 3, 160, 1])
+        }))
+        .await;
+
+        assert!(
+            matches!(result, Ok(crate::tests::raw_no_crypto::ServerSignal::Survived { .. })),
+            "a mode list ended by an undefined opcode closed the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn locally_closed_channel_is_forgotten_after_the_peer_closes() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        session
+            .channels
+            .insert(channel, crate::channels::ChannelRef::new(sender));
+
+        // The local close removes the protocol state at once.
+        session.close(channel).unwrap();
+        assert!(!session.common.is_established_channel(channel));
+        assert!(session.channels.contains_key(&channel));
+
+        let mut packet = vec![msg::CHANNEL_CLOSE];
+        channel.0.encode(&mut packet).unwrap();
+        let mut handler = ChannelCallbackProbe::default();
+        session.process_packet(&mut handler, &packet).await.unwrap();
+
+        assert!(!session.channels.contains_key(&channel));
+        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Close)));
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
     async fn malformed_pty_req_trailing_bytes_rejected_by_server() {
         let result = timeout(raw_channel_request_signal(|server_channel| {
             let mut payload = pty_req_payload(server_channel, &[Pty::TTY_OP_END as u8]);
@@ -970,7 +1007,7 @@ impl Encrypted {
         // The authorized RSA key format is ssh-rsa, but authentication must
         // request rsa-sha2-256 or rsa-sha2-512. The ssh-rsa request signs
         // with SHA-1 and is outside this node's accepted key policy.
-        if pubkey_algo == "ssh-rsa" {
+        if pubkey_algo == "ssh-rsa" || pubkey_algo == "ssh-rsa-cert-v01@openssh.com" {
             auth_user.clear();
             reject_auth_request(until, &mut self.write, auth_request).await?;
             return Ok(());
@@ -1298,6 +1335,12 @@ impl Session {
                 let channel_num = map_err!(ChannelId::decode(r))?;
                 map_err!(ensure_end(r))?;
                 if !self.common.is_established_channel(channel_num) {
+                    // The answer to a close this side sent first: the protocol
+                    // state went then, and the channel's entry goes now.
+                    if let Some(chan) = self.channels.remove(&channel_num) {
+                        let _ = chan.try_send(ChannelMsg::Close);
+                        return handler.channel_close(channel_num, self).await;
+                    }
                     return Ok(());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {
@@ -1480,6 +1523,11 @@ impl Session {
                                     if mode_bytes.len() != 1 {
                                         return Err(Error::Inconsistent.into());
                                     }
+                                    break;
+                                }
+                                // RFC 4254 section 8: opcodes 160 to 255 have
+                                // no defined argument and end the parsing.
+                                if code >= 160 {
                                     break;
                                 }
                                 if mode_bytes.len() < 5 {

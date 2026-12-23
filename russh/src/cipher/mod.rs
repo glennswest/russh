@@ -150,6 +150,14 @@ pub(crate) static CIPHERS: LazyLock<HashMap<&'static Name, &(dyn Cipher + Send +
         h
     });
 
+/// The cipher negotiated for each direction (RFC 4253 section 7.1 negotiates
+/// them separately, so they can differ).
+#[derive(Debug, Copy, Clone)]
+pub struct NamePair {
+    pub remote_to_local: Name,
+    pub local_to_remote: Name,
+}
+
 #[derive(Debug, PartialEq, Eq, Copy, Clone, Hash)]
 pub struct Name(&'static str);
 impl AsRef<str> for Name {

@@ -420,7 +420,10 @@ fn compute_keys(
     let c = kex.compute_keys(
         session_id_ref,
         &hash,
-        names.cipher,
+        crate::cipher::NamePair {
+            remote_to_local: names.client_cipher,
+            local_to_remote: names.server_cipher,
+        },
         names.client_mac,
         names.server_mac,
         true,

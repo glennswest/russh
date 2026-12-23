@@ -506,6 +506,11 @@ impl Session {
                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
                 map_err!(ensure_end(&r))?;
                 if !self.common.is_established_channel(channel_num) {
+                    // The answer to a close this side sent first.
+                    if let Some(chan) = self.channels.remove(&channel_num) {
+                        let _ = chan.try_send(ChannelMsg::Close);
+                        return client.channel_close(channel_num, self).await;
+                    }
                     return Ok(());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {
