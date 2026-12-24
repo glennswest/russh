@@ -1176,6 +1176,13 @@ impl Encrypted {
                             Ok(Verifier::verify(&pubkey, &buf, &sig).is_ok())
                         })? {
                             debug!("signature verified");
+                            handler
+                                .auth_publickey_proof(
+                                    session_id,
+                                    sig_init_buffer,
+                                    &encoded_signature,
+                                )
+                                .await?;
                             let auth = match pk_or_cert {
                                 PublicKeyOrCertificate::PublicKey { ref key, .. } => {
                                     handler.auth_publickey(user, key).await?
