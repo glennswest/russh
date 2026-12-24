@@ -138,8 +138,9 @@ impl russh::server::Handler for Server {
     ) -> Result<bool, Self::Error> {
         let tcp_addr = self.0;
         let handle = session.handle();
+        // Listen before the answer: the client connects as soon as it has it.
+        let listener = TcpListener::bind(tcp_addr).await?;
         tokio::spawn(async move {
-            let listener = TcpListener::bind(tcp_addr).await.unwrap();
             while let Ok((mut stream, _)) = listener.accept().await {
                 let handle = handle.clone();
                 tokio::spawn(async move {
