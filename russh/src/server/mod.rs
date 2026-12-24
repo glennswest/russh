@@ -270,6 +270,22 @@ pub trait Handler: Sized {
         async { Ok(Auth::Accept) }
     }
 
+    /// Called with what proves a "publickey" login, after the signature has been
+    /// verified and before [`Handler::auth_publickey`] or
+    /// [`Handler::auth_openssh_certificate`]. With it, another process can verify
+    /// the login again: `signature` (algorithm and data, RFC 4253 section 6.6) is
+    /// over the session identifier as an SSH string, followed by `request`
+    /// (RFC 4252 section 7).
+    #[allow(unused_variables)]
+    fn auth_publickey_proof(
+        &mut self,
+        session_id: &[u8],
+        request: &[u8],
+        signature: &[u8],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+
     /// Check authentication using the "publickey" method. This method
     /// is called after the signature has been verified and key
     /// ownership has been confirmed.
