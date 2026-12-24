@@ -270,6 +270,20 @@ pub trait Handler: Sized {
         async { Ok(Auth::Accept) }
     }
 
+    /// Called when a client offers an OpenSSH certificate, before it has proved that
+    /// it has the key. The certificate's signature and its times have been checked,
+    /// and whether anybody trusts its authority has not. As with
+    /// [`Handler::auth_publickey_offered`], the login itself is decided later, in
+    /// [`Handler::auth_openssh_certificate`].
+    #[allow(unused_variables)]
+    fn auth_openssh_certificate_offered(
+        &mut self,
+        user: &str,
+        certificate: &Certificate,
+    ) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
+        async { Ok(Auth::Accept) }
+    }
+
     /// Called with what proves a "publickey" login, after the signature has been
     /// verified and before [`Handler::auth_publickey`] or
     /// [`Handler::auth_openssh_certificate`]. With it, another process can verify

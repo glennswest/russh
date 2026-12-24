@@ -1160,7 +1160,14 @@ impl Encrypted {
                     } else {
                         auth_user.clear();
                         auth_user.push_str(user);
-                        let auth = handler.auth_publickey_offered(user, &pubkey).await?;
+                        let auth = match pk_or_cert {
+                            PublicKeyOrCertificate::PublicKey { ref key, .. } => {
+                                handler.auth_publickey_offered(user, key).await?
+                            }
+                            PublicKeyOrCertificate::Certificate(ref cert) => {
+                                handler.auth_openssh_certificate_offered(user, cert).await?
+                            }
+                        };
                         auth == Auth::Accept
                     };
 
@@ -1223,7 +1230,14 @@ impl Encrypted {
                     map_err!(ensure_end(r))?;
                     auth_user.clear();
                     auth_user.push_str(user);
-                    let auth = handler.auth_publickey_offered(user, &pubkey).await?;
+                    let auth = match pk_or_cert {
+                        PublicKeyOrCertificate::PublicKey { ref key, .. } => {
+                            handler.auth_publickey_offered(user, key).await?
+                        }
+                        PublicKeyOrCertificate::Certificate(ref cert) => {
+                            handler.auth_openssh_certificate_offered(user, cert).await?
+                        }
+                    };
                     match auth {
                         Auth::Accept => {
                             let mut public_key = Vec::new();
