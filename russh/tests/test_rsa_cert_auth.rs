@@ -54,7 +54,7 @@ async fn connect() -> client::Handle<AcceptServerKey> {
 }
 
 #[tokio::test]
-async fn rsa_certificate_authenticates_with_every_hash() {
+async fn rsa_certificate_authenticates_with_sha2_only() {
     let key =
         Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Rsa { hash: None }).unwrap());
     let ca = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
@@ -75,6 +75,7 @@ async fn rsa_certificate_authenticates_with_every_hash() {
             )
             .await
             .unwrap();
-        assert!(result.success(), "hash {hash:?}: {result:?}");
+        // This branch refuses SHA-1.
+        assert_eq!(result.success(), hash.is_some(), "hash {hash:?}: {result:?}");
     }
 }
