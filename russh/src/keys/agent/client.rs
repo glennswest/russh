@@ -3,12 +3,12 @@ use core::str;
 use byteorder::{BigEndian, ByteOrder};
 use bytes::Bytes;
 use log::{debug, error};
-use ssh_encoding::{Decode, Encode, Reader};
+use ssh_encoding::{Decode, Decoder, Encode, Reader};
 use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey, Signature};
 use tokio;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::{AgentIdentity, Constraint, msg};
+use super::{AgentIdentity, AgentSessionBinding, Constraint, msg};
 use crate::CryptoVec;
 use crate::helpers::EncodedExt;
 use crate::keys::{Error, key};
@@ -152,6 +152,30 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         }
     }
 
+    /// Bind this agent connection to an authenticated SSH server session.
+    ///
+    /// OpenSSH agents require `session-bind@openssh.com` before they expose or
+    /// use destination-constrained identities. Call this before requesting
+    /// identities. Set `forwarding` to `false` for direct client
+    /// authentication and to `true` before relaying a forwarded agent socket.
+    pub async fn bind_session(
+        &mut self,
+        binding: &AgentSessionBinding,
+        forwarding: bool,
+    ) -> Result<(), Error> {
+        self.buf.clear();
+        self.buf.resize(4, 0);
+        msg::EXTENSION.encode(&mut self.buf)?;
+        "session-bind@openssh.com".encode(&mut self.buf)?;
+        binding.host_key.as_slice().encode(&mut self.buf)?;
+        binding.session_id.encode(&mut self.buf)?;
+        binding.signature.as_slice().encode(&mut self.buf)?;
+        u8::from(forwarding).encode(&mut self.buf)?;
+        let len = self.buf.len() - 4;
+        BigEndian::write_u32(&mut self.buf, len as u32);
+        self.read_success().await
+    }
+
     /// Send a key to the agent, with a (possibly empty) slice of
     /// constraints to apply when using the key to sign.
     pub async fn add_identity(
@@ -194,8 +218,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         let len = self.buf.len() - 4;
         BigEndian::write_u32(&mut self.buf[..], len as u32);
 
-        self.read_success().await?;
-        Ok(())
+        self.read_success().await
     }
 
     /// Add a smart card to the agent, with a (possibly empty) set of
@@ -275,7 +298,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         let mut identities = Vec::new();
 
         #[allow(clippy::indexing_slicing)] // static length
-        if let Some((&msg::IDENTITIES_ANSWER, mut r)) = self.buf.split_first() {
+        if let Some((&msg::IDENTITIES_ANSWER, r)) = self.buf.split_first() {
+            let mut r = Decoder::new(r)?;
             let n = u32::decode(&mut r)?;
             for _ in 0..n {
                 let key_blob = Bytes::decode(&mut r)?;
@@ -284,9 +308,13 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
                 // Check if blob starts with a certificate algorithm by reading the algorithm string.
                 // Certificate algorithms end with "-cert-v01@openssh.com".
                 // This avoids parsing the blob twice for regular keys.
+                key::check_cert_nesting(&key_blob)?;
                 let identity = if Self::is_certificate_blob(&key_blob) {
-                    match Certificate::decode(&mut key_blob.as_ref()) {
-                        Ok(cert) => AgentIdentity::Certificate { certificate: cert, comment },
+                    match Certificate::decode(&mut Decoder::new(key_blob.as_ref())?) {
+                        Ok(cert) => AgentIdentity::Certificate {
+                            certificate: cert,
+                            comment,
+                        },
                         Err(_) => {
                             // Fallback to public key if certificate parsing fails
                             let key = key::parse_public_key(&key_blob)?;
@@ -350,7 +378,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.read_response().await?;
 
         match self.buf.split_first() {
-            Some((&msg::SIGN_RESPONSE, mut r)) => {
+            Some((&msg::SIGN_RESPONSE, r)) => {
+                let mut r = Decoder::new(r)?;
                 self.write_signature(&mut r, hash, &mut data)?;
                 Ok(data)
             }
@@ -400,7 +429,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.read_response().await?;
 
         match self.buf.split_first() {
-            Some((&msg::SIGN_RESPONSE, mut r)) => {
+            Some((&msg::SIGN_RESPONSE, r)) => {
+                let mut r = Decoder::new(r)?;
                 self.write_signature(&mut r, hash, &mut data)?;
                 Ok(data)
             }
@@ -442,11 +472,12 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
 
     fn write_signature<R: Reader>(
         &self,
-        r: &mut R,
+        r: &mut Decoder<R>,
         hash: u32,
         data: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let mut resp = &Bytes::decode(r)?[..];
+        let resp = Bytes::decode(r)?;
+        let mut resp = Decoder::new(&resp[..])?;
         let t = String::decode(&mut resp)?;
         if (hash == 2 && t == "rsa-sha2-256") || (hash == 4 && t == "rsa-sha2-512") || hash == 0 {
             let sig = Bytes::decode(&mut resp)?;
@@ -509,8 +540,10 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.read_response().await?;
 
         match self.buf.split_first() {
-            Some((&msg::SIGN_RESPONSE, mut r)) => {
-                let mut resp = &Bytes::decode(&mut r)?[..];
+            Some((&msg::SIGN_RESPONSE, r)) => {
+                let mut r = Decoder::new(r)?;
+                let resp = Bytes::decode(&mut r)?;
+                let mut resp = Decoder::new(&resp[..])?;
                 let sig = Signature::decode(&mut resp)?;
                 Ok(sig)
             }
@@ -560,7 +593,13 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.buf.extend_from_slice(ext);
         let len = self.buf.len() - 4;
         BigEndian::write_u32(&mut self.buf[..], len as u32);
-        self.read_success().await
+        self.read_response().await?;
+        // draft-miller-ssh-agent 4.7: a supported extension may reply with
+        // SUCCESS or EXTENSION_RESPONSE; anything else is a failure.
+        match self.buf.first() {
+            Some(&msg::SUCCESS) | Some(&msg::EXTENSION_RESPONSE) => Ok(()),
+            _ => Err(Error::AgentFailure),
+        }
     }
 
     /// Ask the agent what extensions about supported extensions.
@@ -574,7 +613,8 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
         self.read_response().await?;
 
         match self.buf.split_first() {
-            Some((&msg::SUCCESS, mut r)) => {
+            Some((&msg::SUCCESS, r)) => {
+                let mut r = Decoder::new(r)?;
                 ext.extend(&Bytes::decode(&mut r)?);
                 Ok(true)
             }
@@ -632,6 +672,53 @@ mod tests {
             assert_eq!(body, [msg::ADD_SMARTCARD_KEY_CONSTRAINED, 0, 0, 0, 1, b'r', 0, 0, 0, 0, msg::CONSTRAIN_CONFIRM]);
             assert_eq!(result.is_ok(), accepted);
         }
+    }
+
+    /// Runs `op` against an agent that answers every request with `reply`.
+    fn with_reply<F, T>(reply: &'static [u8], op: F) -> Result<T, Error>
+    where
+        F: for<'a> FnOnce(
+            &'a mut AgentClient<tokio::io::DuplexStream>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, Error>> + 'a>,
+        >,
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (mut writer, reader) = tokio::io::duplex(64);
+            tokio::spawn(async move {
+                let mut frame = [0u8; 4];
+                writer.read_exact(&mut frame).await?;
+                let mut body = vec![0; BigEndian::read_u32(&frame) as usize];
+                writer.read_exact(&mut body).await?;
+                BigEndian::write_u32(&mut frame, reply.len() as u32);
+                writer.write_all(&frame).await?;
+                writer.write_all(reply).await?;
+                Ok::<(), std::io::Error>(())
+            });
+            let mut client = AgentClient::connect(reader);
+            op(&mut client).await
+        })
+    }
+
+    #[test]
+    fn failure_reply_is_an_error() {
+        let err = with_reply(&[msg::FAILURE], |c| Box::pin(c.lock(b"pw"))).unwrap_err();
+        assert!(matches!(err, Error::AgentFailure));
+        let err = with_reply(&[msg::FAILURE], |c| Box::pin(c.extension(b"x", b""))).unwrap_err();
+        assert!(matches!(err, Error::AgentFailure));
+    }
+
+    #[test]
+    fn extension_accepts_success_and_extension_response() {
+        with_reply(&[msg::SUCCESS], |c| Box::pin(c.extension(b"x", b""))).unwrap();
+        with_reply(&[msg::EXTENSION_RESPONSE, 1, 2, 3], |c| {
+            Box::pin(c.extension(b"x", b""))
+        })
+        .unwrap();
     }
 
     #[test]

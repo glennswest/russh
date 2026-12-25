@@ -1,6 +1,6 @@
 # The storm branch
 
-`storm` is upstream `v0.64.1` (`e5d80a07dc554480b6ea3b2e14adfc190407b627`) with our changes as commits. It is the SSH library of [glennswest/narrowd](https://github.com/glennswest/narrowd), whose `storm` branch names one commit of this one. [stormshell-admin](https://github.com/glennswest/stormshell-admin) builds and tests both.
+`storm` is upstream `v0.66.2` (`783e717f416b0d57b4d85ffb64de6853fb519634`) with our changes as commits. It began at `v0.64.1`. It is the SSH library of [glennswest/narrowd](https://github.com/glennswest/narrowd), whose `storm` branch names one commit of this one. [stormshell-admin](https://github.com/glennswest/stormshell-admin) builds and tests both.
 
 `main` and the other branches are upstream's and are not built.
 
@@ -18,7 +18,15 @@ Only a reviewed merge brings upstream code in:
 ## Tests
 
 ```bash
-cargo test --locked -p russh --no-default-features --features ring,rsa --lib --tests
+cargo test --locked -p russh --no-default-features --lib --tests --features \
+    ring,cipher-aes-ctr,cipher-aes-gcm,kex-dh,kex-ecdh,kex-mlkem,key-ecdsa,key-encryption,key-rsa
 ```
 
-`Cargo.lock` is committed on this branch, although upstream ignores it, so that the tests build the same dependencies each time.
+These are the features that narrowd and the clients use between them. Since 0.66 each algorithm is a feature: with `default-features = false`, one that is not named is not there, without a warning.
+
+`Cargo.lock` is upstream's.
+
+## Where we differ on purpose
+
+- Logins that sign with SHA-1 (`ssh-rsa`) are refused before the handler sees them.
+- The session never waits for the consumer of a channel, and gives window for the data that it took (`src/channels/queue.rs`). Upstream has its own way since 0.67.
